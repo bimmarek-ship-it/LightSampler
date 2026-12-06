@@ -1,0 +1,16 @@
+version: 0.1.{build}
+image: Visual Studio 2022
+configuration: Release
+platform: x64
+clone_depth: 1
+
+build_script:
+  - cmd: cmake -B build -G "Visual Studio 17 2022" -A x64
+  - cmd: cmake --build build --config Release --parallel
+
+after_build:
+  - cmd: 7z a LightSampler-win64.zip "build\LightSampler_artefacts\Release\VST3" "build\LightSampler_artefacts\Release\Standalone"
+
+artifacts:
+  - path: LightSampler-win64.zip
+    name: LightSampler-win64
