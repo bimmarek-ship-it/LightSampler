@@ -40,6 +40,18 @@ SlotPanel::SlotPanel (LightSamplerProcessor& p, int index)
     for (auto* b : { &fileButton, &folderButton, &removeButton })
         addAndMakeVisible (b);
 
+    fxButton.setClickingTogglesState (true);
+    fxButton.setColour (TextButton::buttonOnColourId, Colour (0xffff9f2e));
+    fxButton.setColour (TextButton::textColourOnId, Colours::black);
+    fxButton.onClick = [this] { fxShown = fxButton.getToggleState(); applyMode(); };
+    addAndMakeVisible (fxButton);
+
+    for (int i = 0; i < kChannelFxSlots; ++i)
+    {
+        fxRows[(size_t) i] = std::make_unique<FxSlotRow> (proc.getPluginHost(), proc.getChannelFx (slot), i);
+        addChildComponent (*fxRows[(size_t) i]);
+    }
+
     // lista de presets (so aparece para SF2 com mais de um preset)
     addChildComponent (presetBox);
     presetBox.onChange = [this]
@@ -74,6 +86,21 @@ SlotPanel::SlotPanel (LightSamplerProcessor& p, int index)
     };
 
     removeButton.onClick = [this] { if (onRemove) onRemove(); };
+}
+
+void SlotPanel::applyMode()
+{
+    for (auto* c : std::initializer_list<Component*> { &volume, &pan, &attack, &release, &channel, &modBox })
+        c->setVisible (! fxShown);
+
+    presetBox.setVisible (! fxShown && presetWanted);
+
+    for (auto& row : fxRows)
+        row->setVisible (fxShown);
+
+    fxButton.setToggleState (fxShown, dontSendNotification);
+    resized();
+    repaint();
 }
 
 void SlotPanel::load (const File& f)
@@ -121,14 +148,31 @@ void SlotPanel::tick()
         presetBox.setSelectedItemIndex (info.presetIndex, dontSendNotification);
 
         const bool show = shownPresets.size() > 1;
-        if (show != presetBox.isVisible())
+        if (show != presetWanted)
         {
-            presetBox.setVisible (show);
-            resized();
+            presetWanted = show;
+            applyMode();
         }
 
         needRepaint = true;
     }
+
+    auto& fx = proc.getChannelFx (slot);
+
+    if (fx.getRevision() != shownFxRevision)
+    {
+        shownFxRevision = fx.getRevision();
+        const int n = fx.getNumLoaded();
+        fxButton.setButtonText (n > 0 ? "FX " + String (n) : String ("FX"));
+    }
+
+    if (fxShown)
+        for (auto& row : fxRows)
+            row->tick();
+
+    String fxError;
+    if (fx.takeError (fxError))
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Efeito do canal " + String (slot + 1), fxError);
 
     const bool loadingNow = proc.isSlotLoading (slot);
     if (loadingNow != shownLoading)
@@ -173,7 +217,7 @@ void SlotPanel::paint (Graphics& g)
     g.setColour (selected ? Colour (0xffff9f2e) : Colour (0xff3a404c));
     g.drawRoundedRectangle (bounds, 6.0f, selected ? 2.0f : 1.0f);
 
-    auto head = getLocalBounds().reduced (10, 8).removeFromTop (22).withTrimmedRight (26);
+    auto head = getLocalBounds().reduced (10, 8).removeFromTop (22).withTrimmedRight (76);
     g.setColour (Colour (0xff7f8a9c));
     g.setFont (Font (FontOptions (12.0f)));
     g.drawText (String (slot + 1), head.removeFromLeft (14), Justification::centredLeft);
@@ -211,13 +255,29 @@ void SlotPanel::resized()
     auto r = getLocalBounds().reduced (8);
 
     r.removeFromTop (22);
-    removeButton.setBounds (getLocalBounds().reduced (8).removeFromTop (22).removeFromRight (22));
+    auto headRow = getLocalBounds().reduced (8).removeFromTop (22);
+    removeButton.setBounds (headRow.removeFromRight (22));
+    headRow.removeFromRight (4);
+    fxButton.setBounds (headRow.removeFromRight (48));
     r.removeFromTop (4);
 
     auto buttons = r.removeFromTop (24);
     fileButton.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).withTrimmedRight (2));
     folderButton.setBounds (buttons.withTrimmedLeft (2));
     r.removeFromTop (6);
+
+    if (fxShown)
+    {
+        for (auto& row : fxRows)
+        {
+            row->setBounds (r.removeFromTop (30));
+            r.removeFromTop (6);
+        }
+
+        meterArea = {};
+        labels.clear();
+        return;
+    }
 
     if (presetBox.isVisible())
     {
@@ -277,7 +337,7 @@ void CoverageKeyboard::drawBlackNote (int note, Graphics& g, Rectangle<float> ar
 }
 
 LightSamplerEditor::LightSamplerEditor (LightSamplerProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), keyboard (p.keyboardState), mapping (p)
+    : AudioProcessorEditor (&p), proc (p), keyboard (p.keyboardState), mapping (p), masterPanel (p)
 {
     rackView.setViewedComponent (&rack, false);
     rackView.setScrollBarsShown (true, false);
@@ -305,6 +365,13 @@ LightSamplerEditor::LightSamplerEditor (LightSamplerProcessor& p)
     mappingButton.onClick = [this] { setMappingShown (mappingButton.getToggleState()); };
     addAndMakeVisible (mappingButton);
     addChildComponent (mapping);
+
+    masterButton.setClickingTogglesState (true);
+    masterButton.setColour (TextButton::buttonOnColourId, Colour (0xffff9f2e));
+    masterButton.setColour (TextButton::textColourOnId, Colours::black);
+    masterButton.onClick = [this] { setMasterShown (masterButton.getToggleState()); };
+    addAndMakeVisible (masterButton);
+    addChildComponent (masterPanel);
 
     typingPlaying.fill (-1);
     setWantsKeyboardFocus (true);
@@ -547,11 +614,38 @@ void LightSamplerEditor::setMappingShown (bool show)
     mappingShown = show;
     mappingButton.setToggleState (show, dontSendNotification);
 
-    rackView.setVisible (! show);
-    mapping.setVisible (show);
+    if (show && masterShown)
+    {
+        masterShown = false;
+        masterButton.setToggleState (false, dontSendNotification);
+    }
+
+    updateViews();
 
     if (show)
         mapping.setSlot (selectedSlot);
+}
+
+void LightSamplerEditor::setMasterShown (bool show)
+{
+    masterShown = show;
+    masterButton.setToggleState (show, dontSendNotification);
+
+    if (show && mappingShown)
+    {
+        mappingShown = false;
+        mappingButton.setToggleState (false, dontSendNotification);
+    }
+
+    updateViews();
+    repaint();
+}
+
+void LightSamplerEditor::updateViews()
+{
+    rackView.setVisible (! mappingShown && ! masterShown);
+    mapping.setVisible (mappingShown);
+    masterPanel.setVisible (masterShown);
 }
 
 void LightSamplerEditor::refreshKeyboard (bool scrollToInstrument)
@@ -585,10 +679,10 @@ void LightSamplerEditor::paint (Graphics& g)
 
     g.setColour (Colour (0xff7f8a9c));
     g.setFont (Font (FontOptions (12.0f)));
-    g.drawText ("Arraste WAV, MP3, SF2, SFZ ou uma pasta (C3.wav, F#2.wav...) para um canal",
-                440, 10, getWidth() - 456, 28, Justification::centredRight);
+    g.drawText ("Arraste WAV, MP3, SF2, SFZ ou pasta para um canal",
+                560, 10, getWidth() - 576, 28, Justification::centredRight);
 
-    if (proc.getNumChannels() == 0 && ! mappingShown)
+    if (proc.getNumChannels() == 0 && ! mappingShown && ! masterShown)
     {
         g.setColour (Colour (0xff7f8a9c));
         g.setFont (Font (FontOptions (16.0f)));
@@ -615,6 +709,7 @@ void LightSamplerEditor::resized()
 {
     auto r = getLocalBounds();
     addButton.setBounds (getLocalBounds().removeFromTop (44).withTrimmedLeft (180).withWidth (170).reduced (0, 8));
+    masterButton.setBounds (getLocalBounds().removeFromTop (44).withTrimmedLeft (360).withWidth (110).reduced (0, 8));
     r.removeFromTop (44);
 
     auto footer = r.removeFromBottom (44);
@@ -644,6 +739,7 @@ void LightSamplerEditor::resized()
     r.reduce (12, 0);
     mapping.setBounds (r);
     emptyHintArea = r;
+    masterPanel.setBounds (r);
     rackView.setBounds (r);
     layoutRack();
 }
@@ -660,6 +756,9 @@ void LightSamplerEditor::timerCallback()
 
     if (mappingShown)
         mapping.refresh();
+
+    if (masterShown)
+        masterPanel.tick();
 
     if (proc.getChannelsRevision() != channelsRevision)
         syncChannels();

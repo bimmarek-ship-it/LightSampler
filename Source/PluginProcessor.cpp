@@ -28,6 +28,12 @@ LightSamplerProcessor::LightSamplerProcessor()
         p.modMode = apvts.getRawParameterValue ("mw" + String (i));
     }
 
+    for (auto& chain : channelFx)
+        chain = std::make_unique<FxChain> (pluginHost, kChannelFxSlots);
+
+    masterFx = std::make_unique<FxChain> (pluginHost, kMasterFxSlots);
+
+    monoParam = apvts.getRawParameterValue ("monomaster");
     masterParam = apvts.getRawParameterValue ("master");
     vibRateParam = apvts.getRawParameterValue ("vibrate");
     vibDepthParam = apvts.getRawParameterValue ("vibdepth");
@@ -65,6 +71,8 @@ AudioProcessorValueTreeState::ParameterLayout LightSamplerProcessor::createLayou
                                                             StringArray { "Roda: Vibrato", "Roda: Volume", "Roda: Nada" }, 0));
     }
 
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID ("monomaster", 1), "Saida master",
+                                                        StringArray { "Stereo", "Mono" }, 0));
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID ("master", 1), "Master",
                                                        NormalisableRange<float> (0.0f, 1.0f), 0.8f));
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID ("vibrate", 1), "Vibrato velocidade",
@@ -74,10 +82,16 @@ AudioProcessorValueTreeState::ParameterLayout LightSamplerProcessor::createLayou
     return layout;
 }
 
-void LightSamplerProcessor::prepareToPlay (double sampleRate, int)
+void LightSamplerProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     for (auto& s : slots)
         s.prepare (sampleRate);
+
+    for (auto& chain : channelFx)
+        chain->prepare (sampleRate, samplesPerBlock);
+
+    masterFx->prepare (sampleRate, samplesPerBlock);
+    channelBuffers.setSize (2 * ls::kNumSlots, jmax (samplesPerBlock, 4096), false, true, false);
 
     keyboardRouter.reset();
     keyboardMidi.ensureSize (4096); // evita alocar na thread de audio
@@ -156,6 +170,22 @@ void LightSamplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer
     float* left = buffer.getWritePointer (0);
     float* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : left;
 
+    // canais com efeito tocam num buffer proprio (para o efeito ver so aquele canal); os outros vao direto para a saida
+    std::array<bool, ls::kNumSlots> separate {};
+    const bool stereoOut = buffer.getNumChannels() > 1;
+    const bool canSeparate = stereoOut && total <= channelBuffers.getNumSamples();
+
+    for (int i = 0; i < ls::kNumSlots; ++i)
+    {
+        separate[(size_t) i] = canSeparate && active[(size_t) i].load() && channelFx[(size_t) i]->hasAny();
+
+        if (separate[(size_t) i])
+        {
+            channelBuffers.clear (2 * i, 0, total);
+            channelBuffers.clear (2 * i + 1, 0, total);
+        }
+    }
+
     int pos = 0;
 
     auto renderUntil = [&] (int end)
@@ -172,7 +202,9 @@ void LightSamplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer
             const auto& p = params[(size_t) i];
             slots[(size_t) i].setModMode ((int) p.modMode->load());
             slots[(size_t) i].setVibrato (vibRateParam->load(), vibDepthParam->load());
-            slots[(size_t) i].render (left + pos, right + pos, n, p.volume->load(), p.pan->load());
+            float* outL = separate[(size_t) i] ? channelBuffers.getWritePointer (2 * i) + pos : left + pos;
+            float* outR = separate[(size_t) i] ? channelBuffers.getWritePointer (2 * i + 1) + pos : right + pos;
+            slots[(size_t) i].render (outL, outR, n, p.volume->load(), p.pan->load());
         }
 
         pos = end;
@@ -192,6 +224,30 @@ void LightSamplerProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer
     }
 
     renderUntil (total);
+
+    for (int i = 0; i < ls::kNumSlots; ++i)
+    {
+        if (! separate[(size_t) i])
+            continue;
+
+        float* pointers[2] = { channelBuffers.getWritePointer (2 * i), channelBuffers.getWritePointer (2 * i + 1) };
+        AudioBuffer<float> view (pointers, 2, total);
+        channelFx[(size_t) i]->process (view);
+        buffer.addFrom (0, 0, pointers[0], total);
+        buffer.addFrom (1, 0, pointers[1], total);
+    }
+
+    if (stereoOut && masterFx->hasAny())
+        masterFx->process (buffer);
+
+    if (stereoOut && monoParam->load() > 0.5f)
+    {
+        for (int i = 0; i < total; ++i)
+        {
+            const float m = 0.5f * (left[i] + right[i]);
+            left[i] = right[i] = m;
+        }
+    }
 
     const float master = masterParam->load();
     buffer.applyGainRamp (0, total, lastMaster, master);
@@ -443,6 +499,7 @@ int LightSamplerProcessor::addChannel()
 
         slots[(size_t) i].requestPanic();
         slots[(size_t) i].setInstrument (nullptr); // comeca sempre vazio
+        channelFx[(size_t) i]->clearAll();
         {
             const ScopedLock errors (errorLock);
             loadErrors[(size_t) i].clear();
@@ -468,6 +525,8 @@ void LightSamplerProcessor::removeChannel (int slot)
         slots[(size_t) slot].setInstrument (nullptr);
         ++channelsRevision;
     }
+
+    channelFx[(size_t) slot]->clearAll();
 
     const String i (slot);
 
@@ -638,6 +697,11 @@ void LightSamplerProcessor::getStateInformation (MemoryBlock& dest)
             activeList.add (String (i));
 
     state.setProperty ("channels", activeList.joinIntoString (","), nullptr);
+    state.setProperty ("fxmaster", masterFx->saveState(), nullptr);
+
+    for (int i = 0; i < ls::kNumSlots; ++i)
+        state.setProperty (Identifier ("fx" + String (i)),
+                           active[(size_t) i].load() ? channelFx[(size_t) i]->saveState() : String(), nullptr);
 
     for (int i = 0; i < ls::kNumSlots; ++i)
     {
@@ -700,6 +764,12 @@ void LightSamplerProcessor::setStateInformation (const void* data, int size)
             removeChannel (i);
         }
     }
+
+    masterFx->restoreState (tree.getProperty ("fxmaster").toString());
+
+    for (int i = 0; i < ls::kNumSlots; ++i)
+        if (wanted.test ((size_t) i))
+            channelFx[(size_t) i]->restoreState (tree.getProperty (Identifier ("fx" + String (i))).toString());
 
     for (int i = 0; i < ls::kNumSlots; ++i)
     {

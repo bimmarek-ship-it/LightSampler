@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FxUi.h"
 #include "MappingEditor.h"
 #include "PluginProcessor.h"
 
@@ -24,7 +25,12 @@ public:
 
 private:
     void load (const juce::File&);
+    void applyMode(); // alterna entre os controles do canal e os slots de efeito
     bool selected = false;
+    bool fxShown = false, presetWanted = false;
+    unsigned shownFxRevision = 0xffffffffu;
+    juce::TextButton fxButton { "FX" };
+    std::array<std::unique_ptr<FxSlotRow>, kChannelFxSlots> fxRows;
 
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ComboAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
@@ -119,6 +125,11 @@ private:
     CoverageKeyboard keyboard;
     MappingEditor mapping;
     juce::TextButton mappingButton { "Mapping Editor" };
+    juce::TextButton masterButton { "Master" };
+    MasterPanel masterPanel;
+    bool masterShown = false;
+    void setMasterShown (bool show);
+    void updateViews();
     bool mappingShown = false;
     juce::String keyboardIdentity;
     juce::Rectangle<int> keyboardLabel;

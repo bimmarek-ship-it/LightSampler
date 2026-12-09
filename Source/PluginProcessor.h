@@ -2,6 +2,8 @@
 
 #include "Common.h"
 #include "Sampler.h"
+#include "FxChain.h"
+#include "PluginHost.h"
 
 class LightSamplerProcessor : public juce::AudioProcessor
 {
@@ -80,6 +82,11 @@ public:
     std::bitset<128> getSlotCoverage (int slot) const;
     float getSlotLevel (int slot) const noexcept { return isValidIndex (slot) ? slots[(size_t) slot].getLevel() : 0.0f; }
 
+    // Efeitos externos (VST3): uma fila por canal e uma no master. Thread de interface.
+    PluginHost& getPluginHost() noexcept { return pluginHost; }
+    FxChain& getChannelFx (int slot) noexcept { return *channelFx[(size_t) slot]; }
+    FxChain& getMasterFx() noexcept { return *masterFx; }
+
     static int parseNoteFromName (const juce::String& stem);
 
     juce::AudioProcessorValueTreeState apvts;
@@ -115,6 +122,12 @@ private:
     float lastMaster = 0.8f;
 
     juce::AudioFormatManager formats;
+
+    PluginHost pluginHost;                                    // antes das filas: e destruido depois delas
+    std::array<std::unique_ptr<FxChain>, ls::kNumSlots> channelFx;
+    std::unique_ptr<FxChain> masterFx;
+    juce::AudioBuffer<float> channelBuffers;                  // 2 canais por canal do rack, so para os que tem efeito
+    std::atomic<float>* monoParam = nullptr;
 
     juce::CriticalSection loadLock, errorLock, editLock;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);

@@ -4,9 +4,24 @@ configuration: Release
 platform: x64
 clone_depth: 1
 
+# ASIO (opcional): defina a variavel ASIO_SDK_URL no AppVeyor (Settings > Environment) com o link de um .zip do
+# ASIO SDK da Steinberg, OU coloque a pasta do SDK em ASIOSDK/ na raiz do repositorio.
 build_script:
-  - cmd: cmake -B build -G "Visual Studio 17 2022" -A x64
-  - cmd: cmake --build build --config Release --parallel
+  - ps: |
+      $extra = @()
+      if ($env:ASIO_SDK_URL) {
+        Invoke-WebRequest -Uri $env:ASIO_SDK_URL -OutFile asio.zip
+        Expand-Archive asio.zip -DestinationPath asio-tmp
+        $header = Get-ChildItem asio-tmp -Recurse -Filter asio.h | Select-Object -First 1
+        if ($header) {
+          $sdk = (Split-Path (Split-Path $header.FullName)) -replace '\\', '/'
+          $extra += "-DASIO_SDK_PATH=$sdk"
+        } else { Write-Host "asio.h nao encontrado no zip do ASIO SDK; seguindo sem ASIO" }
+      }
+      cmake -B build -G "Visual Studio 17 2022" -A x64 @extra
+      if ($LASTEXITCODE -ne 0) { exit 1 }
+      cmake --build build --config Release --parallel
+      if ($LASTEXITCODE -ne 0) { exit 1 }
 
 after_build:
   - cmd: 7z a LightSampler-win64.zip "build\LightSampler_artefacts\Release\VST3" "build\LightSampler_artefacts\Release\Standalone"
