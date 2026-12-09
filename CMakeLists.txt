@@ -32,7 +32,16 @@ juce_add_plugin(LightSampler
 
 target_sources(LightSampler PRIVATE
     Source/Sampler.h
+    Source/TypingKeys.h
     Source/Sampler.cpp
+    Source/Sf2.h
+    Source/Sf2.cpp
+    Source/Sfz.h
+    Source/Sfz.cpp
+    Source/MappingLogic.h
+    Source/MappingLogic.cpp
+    Source/MappingEditor.h
+    Source/MappingEditor.cpp
     Source/PluginProcessor.h
     Source/PluginProcessor.cpp
     Source/PluginEditor.h
@@ -41,6 +50,7 @@ target_sources(LightSampler PRIVATE
 target_compile_definitions(LightSampler PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
+    JUCE_USE_MP3AUDIOFORMAT=1
     JUCE_VST3_CAN_REPLACE_VST2=0)
 
 target_link_libraries(LightSampler
